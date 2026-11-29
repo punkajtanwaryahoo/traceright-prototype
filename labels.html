@@ -93,7 +93,7 @@
         '<div class="grid" style="grid-template-columns:repeat(6,1fr)">';
       set.rows.forEach(function (r) {
         r.pipes.forEach(function (p, k) {
-          html += '<div class="cell pipe"><div class="cap">B' + r.row + ' · pipe ' + (k + 1) + ' · ' + esc(r.sku) + ' · M' + esc(r.machine) + '</div>' +
+          html += '<div class="cell pipe"><div class="cap">B' + r.row + ' · pipe ' + (k + 1) + ' · ' + esc(r.sku) + ' · M' + esc(r.machine) + (r.side ? ' ' + ({ '0': 'L', '1': 'R', '2': '' })[r.side] : '') + '</div>' +
             qrImg(p, 16) + '<div class="code">' + pipeLines(p) + '</div></div>';
         });
       });

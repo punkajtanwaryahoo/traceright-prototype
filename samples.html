@@ -32,7 +32,8 @@
       mm = ('0' + (d.getMonth() + 1)).slice(-2), dd = ('0' + d.getDate()).slice(-2),
       ymd = yy + mm + dd;
   var samples = [
-    ['Pipe QR-24', ymd + '1' + '01' + '00000001' + '1' + '00001' + '0', 'Machine 01, Right side, serial 00001'],
+    ['Pipe QR-24', ymd + '1' + '01' + '00000001' + '1' + '00001' + '0', 'Machine 01, side 1 = Right, serial 00001'],
+    ['Pipe QR-24 (one-sided machine)', ymd + '1' + '02' + '00000003' + '2' + '00001' + '0', 'Machine 02, side 2 = one side, serial 00001'],
     ['Pipe Bundle QR-24', ymd + '1' + '01' + '00000001' + '0001' + '06' + '1', 'Check 1 = Pipe Bundle, qty 06'],
     ['Bundle QR-15', 'T2026' + '0000000001', 'Pre-printed roll label'],
     ['Fittings Box QR-24', ymd + '1' + '10' + '00000021' + '0001' + '25' + '2', 'Check 2 = Fittings Box, qty 25'],

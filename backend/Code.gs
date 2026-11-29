@@ -18,7 +18,7 @@
 
 var SHEET_ID = '16xXpgZybYOijfmOCCjbF-inQQyziryx1XGNzEWbSUF8';
 var TZ = 'Asia/Kolkata';
-var VERSION = '0.3.0';
+var VERSION = '0.3.1';
 var TOKEN_HOURS = 12;
 var PIN_TRIES = 5, PIN_LOCK_MIN = 15;
 
@@ -32,6 +32,7 @@ var COL = {
   AUTH_Requests:  ['REQ_ID','Created_At','Requested_By','Location','Action','Need_Level','Summary','Reason','Payload','Status','Decided_By','Decided_At','Decision_Note','Result']
 };
 var PKG_NAMES = { '1': 'Pipe Bundle', '2': 'Fittings Box', '3': 'Agri Pipe' };
+var SIDE_NAMES = { '0': 'Left', '1': 'Right', '2': 'One side' };
 var LEVEL_NAMES = { 1: 'Operator', 2: 'Supervisor', 3: 'Manager' };
 var ACTION_NAMES = { closePackage: 'Primary Pack', transfer: 'Transfer', sell: 'Sales', returnReceive: 'Return Received',
   unpack: 'Unpack', repack: 'Repack', locationCorrect: 'Location Correction' };
@@ -311,6 +312,19 @@ function locFromQR_(s) {
   return null;
 }
 
+/** Sides of a machine from MAC_Master.MAC_Sides: '2' = Left and Right, '1' = one side. Blank counts as one side. */
+function macSides_(fty, mac) {
+  var m = readTable_('MAC_Master').filter(function (x) { return x.FTY_Code === String(fty) && x.MAC_Code === String(mac); })[0];
+  return m && String(m.MAC_Sides || '').trim() === '2' ? '2' : '1';
+}
+/** Side digit must suit the machine: 0 or 1 on a two-sided machine, 2 on a one-sided machine. */
+function sideError_(pp) {
+  var two = macSides_(pp.factory, pp.machine) === '2';
+  if (two && pp.side === '2') return 'side digit 2 (One side), but MAC-' + pp.factory + '-' + pp.machine + ' has Left and Right sides (0 or 1)';
+  if (!two && pp.side !== '2') return 'side digit ' + pp.side + ' (' + SIDE_NAMES[pp.side] + '), but MAC-' + pp.factory + '-' + pp.machine + ' has one side (2)';
+  return '';
+}
+
 function wipStore_(fty) {
   return readTable_('WHS_Master').filter(function (w) {
     return String(w.FTY_Code) === String(fty) && w.WHS_Type === 'WIP Store' && String(w.WHS_Active).toUpperCase() === 'YES';
@@ -468,6 +482,8 @@ function apiClosePackage_(req, ctx) {
         seen[pc] = 1;
         if (pp.erpPart !== b.erpPart) errors.push('Pipe ' + (i + 1) + ' is SKU part ' + pp.erpPart + ', bundle label is ' + b.erpPart);
         if (pp.machine !== b.machine) warnings.push('Pipe ' + (i + 1) + ' is from machine ' + pp.machine + ', bundle label says ' + b.machine);
+        var se = sideError_(pp);
+        if (se) errors.push('Pipe ' + (i + 1) + ': ' + se);
         if (existsIn_('PIP_Identity', 1, pc)) errors.push('Pipe ' + (i + 1) + ' (' + pc + ') is already in another bundle');
         if (pp.yymmdd !== today_('yyMMdd')) warnings.push('Pipe ' + (i + 1) + ' label is dated ' + pp.date + ', not today');
       });
@@ -537,7 +553,7 @@ function apiReserveLabels_(req, ctx) {
     var bundleQty = Number(config_('Pipe_Bundle_Qty')) || 6;
     var batch = req.kind.toUpperCase() + '-' + today_('yyyyMMdd-HHmmss');
     var when = now_();
-    var rows = [], labelRows = [];
+    var rows = [], labelRows = [], sideTurn = {};
 
     plan.forEach(function (p, i) {
       var s = skus[p[0]];
@@ -547,9 +563,12 @@ function apiReserveLabels_(req, ctx) {
       var row = { row: i + 1, sku: s.SKU_Code, skuName: s.SKU_Description, machine: mac, pkgType: PKG_NAMES[chk], pipes: [] };
 
       if (chk === '1') {
-        var first = nextDaily_('PIPE', ymd, mac, bundleQty);
+        // Two-sided machines alternate Left / Right bundle by bundle; one-sided machines use side 2.
+        var side = macSides_(fty, mac) === '2' ? String((sideTurn[mac] = (sideTurn[mac] || 0) + 1) % 2 === 1 ? 0 : 1) : '2';
+        row.side = side; row.sideName = SIDE_NAMES[side];
+        var first = nextDaily_('PIPE', ymd, mac + '-' + side, bundleQty);
         for (var k = 0; k < bundleQty; k++) {
-          var pc = ymd + fty + mac + s.ERP_Part + '1' + pad_(first + k, 5) + '0';
+          var pc = ymd + fty + mac + s.ERP_Part + side + pad_(first + k, 5) + '0';
           row.pipes.push(pc);
           labelRows.push([pc, 'PIPE_QR24', batch, when, user.code, s.SKU_Code, mac, 'Bundle ' + (i + 1) + ' pipe ' + (k + 1), 'Printed', '']);
         }
@@ -948,7 +967,8 @@ function parseQR_(raw) {
       o.kind = 'PIPE_QR24';
       o.side = s[17];
       o.serial = s.slice(18, 23);
-      if (o.side !== '0' && o.side !== '1') o.errors.push('Side digit must be 0 or 1');
+      if (!SIDE_NAMES[o.side]) o.errors.push('Side digit must be 0 (Left), 1 (Right) or 2 (One side)');
+      o.sideName = SIDE_NAMES[o.side] || '';
       if (o.factory === '0') o.errors.push('Pipe factory digit cannot be 0');
     } else if (o.check === '1' || o.check === '2' || o.check === '3') {
       o.kind = 'BUNDLE_QR24';

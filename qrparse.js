@@ -26,11 +26,11 @@
       if (chk === '0') {
         out.kind = 'PIPE_QR24';
         out.fields = Object.assign(common, {
-          Side: s[17] === '1' ? '1 (Right)' : s[17] === '0' ? '0 (Left)' : s[17],
+          Side: ({ '0': '0 (Left)', '1': '1 (Right)', '2': '2 (One side)' })[s[17]] || s[17],
           'Pipe Serial': s.slice(18, 23),
           Check: '0 = Pipe'
         });
-        if (s[17] !== '0' && s[17] !== '1') out.errors.push('Side digit 18 must be 0 or 1');
+        if ('012'.indexOf(s[17]) < 0) out.errors.push('Side digit 18 must be 0 (Left), 1 (Right) or 2 (One side)');
         if (+s.slice(18, 23) < 1) out.errors.push('Pipe serial must be 00001-99999');
         if (s[6] === '0') out.errors.push('Pipe must be produced in a factory (digit 7 = 1-9)');
       } else if (chk === '1' || chk === '2' || chk === '3') {
