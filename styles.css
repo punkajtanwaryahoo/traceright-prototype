@@ -72,3 +72,7 @@ textarea{width:100%;font-size:16px;padding:10px;border:1px solid #c5ccd4;border-
 .here b{font-size:16px}
 .reader:empty{min-height:0}
 a.tile{text-decoration:none}
+header.bar .brand{display:flex;align-items:center;gap:10px;min-width:0}
+header.bar .logo{height:24px;width:auto;flex:none;display:block}
+header.bar h1{font-size:17px;line-height:1.2}
+header.bar .who{flex:none;margin-left:8px;font-size:12px}
