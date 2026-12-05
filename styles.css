@@ -76,3 +76,10 @@ header.bar .brand{display:flex;align-items:center;gap:10px;min-width:0}
 header.bar .logo{height:24px;width:auto;flex:none;display:block}
 header.bar h1{font-size:17px;line-height:1.2}
 header.bar .who{flex:none;margin-left:8px;font-size:12px}
+/* v0.4 Transfer Notes */
+label.opt{display:block;border:1px solid #d5dbe1;border-radius:10px;padding:8px 10px;margin:4px 0;font-weight:600;cursor:pointer}
+label.opt small{display:block;font-weight:400;color:var(--muted);margin-left:22px}
+label.opt input{margin-right:6px}
+.note{border:1px solid #d5dbe1;border-radius:10px;padding:10px;margin:8px 0;cursor:pointer}
+.note.sel{border-color:#1F3864;box-shadow:0 0 0 2px #d9e1f2}
+.note .list{margin-top:8px}

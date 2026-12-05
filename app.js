@@ -31,7 +31,7 @@
       ? esc(u.name) + ' · ' + esc(u.role) + '<br><b>' + esc(l.code) + '</b><br><button class="link" id="logout">Log out</button>' : '';
     var lo = $('logout'); if (lo) lo.onclick = function () { TRApi.logout(); start(); };
     $('title').textContent = { lookup: 'Lookup', pack: 'Primary Pack', done: 'Primary Pack', move: (window.TRMoveTitle || 'Transfer'),
-      ret: 'Returns', unp: 'Unpack', rep: 'Repack', loc: 'Location Correction', inbox: 'Approvals', myreq: 'My requests',
+      ret: 'Returns', unp: 'Unpack', rep: 'Repack', loc: 'Location Correction', inbox: 'Approvals', myreq: 'My requests', rcv: 'Receive Transfer',
       dash: 'Dashboard', result: 'Saved' }[view] || 'TraceRight';
     document.querySelectorAll('.card.here').forEach(function (c) {
       c.innerHTML = l ? 'You are at <b>' + esc(l.name) + '</b><div class="muted">Fixed for this login. To work elsewhere, log out and log in there.</div>' : '';
@@ -294,12 +294,19 @@
     events.sort(function (a, b) { return (a.When === b.When ? (+a.EVT_ID - +b.EVT_ID) : (a.When > b.When ? 1 : -1)) * (newestFirst ? -1 : 1); });
     return '<div class="timeline">' + events.map(function (e) {
       var path = e.From_Where === e.To_Where ? esc(e.To_Where) : esc(e.From_Where) + ' → ' + esc(e.To_Where);
-      var flag = e.Event === 'Location Corrected' || e.Auth_By || /not today|recorded at|logged in at/.test(e.Reason || '');
+      var flag = e.Event === 'Location Corrected' || e.Event === 'Lost in Transit' || e.Event === 'Returned to Source' || e.Auth_By ||
+        /not today|recorded at|logged in at|Not scanned|Diverted/.test(e.Reason || '');
       return '<div class="ev"><b>' + esc(e.Event) + ' · ' + path + '</b><span class="muted">' + esc(e.When) +
         ' · qty ' + esc(e.Item_Qty) + ' · ' + esc(e.USR_Code) + (e.Auth_By ? ' · authorised by ' + esc(userName(e.Auth_By)) + (e.Auth_Ref ? ' (' + esc(e.Auth_Ref) + ')' : '') : '') +
         ' · EVT ' + esc(e.EVT_ID) + '</span>' +
         (e.Reason ? '<div class="muted">' + (flag ? '⚠ ' : '↳ ') + esc(e.Reason) + '</div>' : '') + '</div>';
     }).join('') + '</div>';
+  }
+  /** Status line; in transit and lost show the route and Transfer Note. */
+  function statusText(k) {
+    if ((k.Current_Status === 'In Transit' || k.Current_Status === 'Lost in Transit') && k.Transit_To)
+      return '<b>' + esc(k.Current_Status) + '</b> · ' + esc(k.Current_Where) + ' → ' + esc(k.Transit_To) + ' · <span class="mono">' + esc(k.Transfer_No) + '</span>';
+    return '<b>' + esc(k.Current_Status) + '</b> · ' + esc(k.Current_Where);
   }
   function skuLine(sku, part) { return sku ? esc(sku.SKU_Code) + ' · ' + esc(sku.SKU_Description) : 'Part ' + esc(part) + ' (not in SKU master)'; }
 
@@ -330,7 +337,7 @@
     var k = r.package;
     h += '<div class="msg ok"><b>' + esc(k.PKG_Type.replace(/^\d = /, '')) + '</b> · ' + skuLine(r.sku, '') + '</div>';
     h += '<div class="card">' + kv([['QR-24', '<span class="mono">' + esc(k.BUN_QR24) + '</span>'], ['QR-15', k.BUN_QR15 ? '<span class="mono">' + esc(k.BUN_QR15) + '</span>' : '<span class="muted">none</span>'],
-      ['Status', '<b>' + esc(k.Current_Status) + '</b> · ' + esc(k.Current_Where)], ['Quantity', esc(k.Current_Qty) + ' (packed ' + esc(k.Packed_Qty) + ')'],
+      ['Status', statusText(k)], ['Quantity', esc(k.Current_Qty) + ' (packed ' + esc(k.Packed_Qty) + ')'],
       ['Origin', esc(k.Origin_Event) + ' · ' + esc(k.Origin_Date)], ['Last event', esc(k.Last_Event_When)]]) + '</div>';
     h += '<div class="card"><h2>Timeline</h2>' + timeline(r.events) + '</div>';
     if (r.pipes && r.pipes.length) {
@@ -515,7 +522,7 @@
   $('d-next').onclick = function () { resetPack(); show('pack'); };
 
   window.TRApp = {
-    show: show, msg: msg, esc: esc, kv: kv, timeline: timeline, camButton: camButton, authCall: authCall, notSaved: notSaved,
+    show: show, msg: msg, esc: esc, kv: kv, timeline: timeline, statusText: statusText, camButton: camButton, authCall: authCall, notSaved: notSaved,
     showResult: showResult, here: here, level: level, userName: userName, LEVEL: LEVEL,
     masters: function () { return M; }, skuByCode: function (c) { return (M && M.skus || []).filter(function (s) { return s.SKU_Code === c; })[0]; },
     skuByPart: function (p) { return skuByPart[p]; }, target: target, todayYYMMDD: todayYYMMDD

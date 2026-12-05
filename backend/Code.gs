@@ -14,11 +14,16 @@
  *       production goes to the factory's WIP Store, Location Corrected (Level 3),
  *       one authorisation method for every check: on-device approver PIN or a
  *       remote request approved from the Inbox.
+ * v0.4: transfers go In Transit on a Transfer Note (Trip or Day note) and reach the
+ *       destination's stock only when scanned in on Receive Transfer. Bundles not
+ *       received by the midnight after the day after loading become Lost in Transit,
+ *       with a Return to Source request in the destination Manager's Inbox.
+ *       Managers and locations carry a department (Production / Supply Chain).
  */
 
 var SHEET_ID = '16xXpgZybYOijfmOCCjbF-inQQyziryx1XGNzEWbSUF8';
 var TZ = 'Asia/Kolkata';
-var VERSION = '0.3.1';
+var VERSION = '0.4.0';
 var TOKEN_HOURS = 12;
 var PIN_TRIES = 5, PIN_LOCK_MIN = 15;
 
@@ -26,16 +31,20 @@ var PIN_TRIES = 5, PIN_LOCK_MIN = 15;
 var COL = {
   PIP_Identity:   ['PIP_QR24','Prod_Date','FTY_Code','MAC_Code','ERP_Part','SKU_Code','Side','Serial_No','Created_At','Created_By'],
   PIP_Membership: ['MEM_ID','PIP_QR24','BUN_QR24','From_Event','From_When','To_Event','To_When','Status','USR_Code'],
-  BUN_Package:    ['BUN_QR24','BUN_QR15','PKG_Type','Origin_Event','Origin_Date','FTY_Code','MAC_or_Loc','SKU_Code','Packed_Qty','Current_Status','Current_Where','Current_Qty','Last_Event_When'],
+  BUN_Package:    ['BUN_QR24','BUN_QR15','PKG_Type','Origin_Event','Origin_Date','FTY_Code','MAC_or_Loc','SKU_Code','Packed_Qty','Current_Status','Current_Where','Current_Qty','Last_Event_When','Transfer_No','Transit_To'],
   BUN_Event:      ['EVT_ID','Client_UUID','BUN_QR24','Event','From_Where','To_Where','When','Item_Qty','Doc_Ref','USR_Code','Auth_By','Auth_Ref','Reason','Corrects_EVT'],
   QR_Labels:      ['Label_Code','Label_Type','Print_Batch','Printed_At','Printed_By','SKU_Code','MAC_or_Loc','Sheet_Row','Status','Used_At'],
-  AUTH_Requests:  ['REQ_ID','Created_At','Requested_By','Location','Action','Need_Level','Summary','Reason','Payload','Status','Decided_By','Decided_At','Decision_Note','Result']
+  AUTH_Requests:  ['REQ_ID','Created_At','Requested_By','Location','Action','Need_Level','Summary','Reason','Payload','Status','Decided_By','Decided_At','Decision_Note','Result','Dept'],
+  TRF_Header:     ['TRN_No','Note_Type','From_Where','To_Where','Note_Date','Created_At','Created_By','Vehicle','Doc_Ref','Status','Closed_At','Lines','Received','Updated_At'],
+  TRF_Line:       ['TRN_No','BUN_QR24','Line_Status','Prev_Status','Qty','Dispatched_At','Dispatched_By','Dispatch_EVT','Received_At','Received_By','Receive_EVT','Receive_Mode','Received_At_Loc']
 };
+var DEPTS = ['Production', 'Supply Chain'];
 var PKG_NAMES = { '1': 'Pipe Bundle', '2': 'Fittings Box', '3': 'Agri Pipe' };
 var SIDE_NAMES = { '0': 'Left', '1': 'Right', '2': 'One side' };
 var LEVEL_NAMES = { 1: 'Operator', 2: 'Supervisor', 3: 'Manager' };
 var ACTION_NAMES = { closePackage: 'Primary Pack', transfer: 'Transfer', sell: 'Sales', returnReceive: 'Return Received',
-  unpack: 'Unpack', repack: 'Repack', locationCorrect: 'Location Correction' };
+  unpack: 'Unpack', repack: 'Repack', locationCorrect: 'Location Correction', receiveTransfer: 'Receive Transfer',
+  receiveAll: 'Receive all (not scanned)', cancelTransfer: 'Cancel Transfer Note', returnToSource: 'Return to Source' };
 
 // ---------------------------------------------------------------- entry points
 
@@ -51,7 +60,10 @@ var PROTECTED = {
   returnReceive: function (r, c) { return apiReturnReceive_(r, c); },
   unpack: function (r, c) { return apiUnpack_(r, c); },
   repack: function (r, c) { return apiRepack_(r, c); },
-  locationCorrect: function (r, c) { return apiLocationCorrect_(r, c); }
+  locationCorrect: function (r, c) { return apiLocationCorrect_(r, c); },
+  receiveTransfer: function (r, c) { return apiReceiveTransfer_(r, c); },
+  receiveAll: function (r, c) { return apiReceiveAll_(r, c); },
+  cancelTransfer: function (r, c) { return apiCancelTransfer_(r, c); }
 };
 
 function doPost(e) {
@@ -65,7 +77,8 @@ function doPost(e) {
     var handlers = {
       ping: apiPing_, masters: apiMasters_, login: apiLogin_,
       checkCode: apiCheckCode_, lookup: apiLookup_, reserveLabels: apiReserveLabels_, info: apiInfo_, dashboard: apiDashboard_,
-      authRequest: apiAuthRequest_, inbox: apiInbox_, myRequests: apiMyRequests_, authDecide: apiAuthDecide_, authCancel: apiAuthCancel_
+      authRequest: apiAuthRequest_, inbox: apiInbox_, myRequests: apiMyRequests_, authDecide: apiAuthDecide_, authCancel: apiAuthCancel_,
+      openTransfers: apiOpenTransfers_
     };
     var fn = handlers[req.action] || PROTECTED[req.action];
     if (!fn) return json_({ ok: false, error: 'Unknown action: ' + req.action });
@@ -73,6 +86,7 @@ function doPost(e) {
     if (publicActions[req.action]) return json_(fn(req, null));
     var user = verifyToken_(req.token);
     if (!user) return json_({ ok: false, error: 'Please log in again', code: 'AUTH' });
+    maybeSweep_();
     var ctx = { user: user, loc: user.loc, level: Number(user.access), authBy: '', authRef: '' };
     if (PROTECTED[req.action] && req.auth) {
       var ap = approverCheck_(req.auth, user);
@@ -86,14 +100,63 @@ function doPost(e) {
   }
 }
 
-/** Run once from the editor (Run > setup) to authorise and check the tabs. */
+/**
+ * Run once from the editor (Run > setup) after pasting a new version. Safe to run again.
+ * v0.4 upgrade: adds the TRF_Header and TRF_Line tabs, the new columns, the department
+ * flags, CONFIG Next_TRN_ID, a Supply Chain Manager row (USR005, inactive until you set
+ * the name and PIN) and the nightly In-Transit check.
+ */
 function setup() {
   var ss = ss_();
-  var need = ['SKU_Master','MAC_Master','WHS_Master','CST_Master','USR_Master','PIP_Identity','PIP_Membership','BUN_Package','BUN_Event','QR_Labels','AUTH_Requests','CONFIG'];
+  ['TRF_Header', 'TRF_Line'].forEach(function (n) {
+    if (!ss.getSheetByName(n)) { var t = ss.insertSheet(n); t.getRange(1, 1, 1, COL[n].length).setValues([COL[n]]); }
+  });
+  addHeader_('BUN_Package', COL.BUN_Package);
+  addHeader_('AUTH_Requests', COL.AUTH_Requests);
+  var wc = addColumn_('WHS_Master', 'WHS_Dept');
+  if (wc) {
+    var w = sh_('WHS_Master'), wv = w.getDataRange().getDisplayValues(), ti = wv[0].indexOf('WHS_Type');
+    for (var i = 1; i < wv.length; i++) if (wv[i][0] && !wv[i][wc - 1]) w.getRange(i + 1, wc).setValue(wv[i][ti] === 'WIP Store' ? 'Production' : 'Supply Chain');
+  }
+  var uc = addColumn_('USR_Master', 'USR_Dept');
+  if (uc) {
+    var u = sh_('USR_Master'), uv = u.getDataRange().getDisplayValues();
+    for (var j = 1; j < uv.length; j++) if (uv[j][0] === 'USR004' && !uv[j][uc - 1]) u.getRange(j + 1, uc).setValue('Production');
+    if (!userByCode_('USR005')) {
+      var hdr = uv[0], row = hdr.map(function (h) {
+        return { USR_Code: 'USR005', USR_Name: 'Supply Chain Manager', USR_Role: 'Manager', USR_Access: '03', USR_PIN: '', USR_Active: 'NO', USR_Dept: 'Supply Chain' }[h] || '';
+      });
+      u.getRange(u.getLastRow() + 1, 1, 1, row.length).setValues([row]);
+    }
+  }
+  if (!configRow_('Next_TRN_ID')) sh_('CONFIG').appendRow(['Next_TRN_ID', 1, 'Next Transfer Note number']);
+  if (typeof ScriptApp !== 'undefined') {
+    var has = ScriptApp.getProjectTriggers().some(function (t) { return t.getHandlerFunction() === 'nightlySweep'; });
+    if (!has) ScriptApp.newTrigger('nightlySweep').timeBased().atHour(0).nearMinute(5).everyDays(1).inTimezone(TZ).create();
+  }
+  var need = ['SKU_Master','MAC_Master','WHS_Master','CST_Master','USR_Master','PIP_Identity','PIP_Membership','BUN_Package','BUN_Event','QR_Labels','AUTH_Requests','TRF_Header','TRF_Line','CONFIG'];
   var missing = need.filter(function (n) { return !ss.getSheetByName(n); });
   secret_();
-  Logger.log(missing.length ? 'Missing tabs: ' + missing.join(', ') : 'All tabs found. Backend ready, version ' + VERSION);
+  Logger.log(missing.length ? 'Missing tabs: ' + missing.join(', ') : 'All tabs found. Backend ready, version ' + VERSION +
+    '. Set the name and PIN of USR005 (Supply Chain Manager) in USR_Master and change USR_Active to YES.');
 }
+/** Adds any missing header cells at the end of row 1 (columns are matched by name). */
+function addHeader_(name, cols) {
+  var sh = sh_(name), lastCol = Math.max(1, sh.getLastColumn ? sh.getLastColumn() : cols.length);
+  var h = sh.getRange(1, 1, 1, lastCol).getDisplayValues()[0];
+  cols.forEach(function (c, i) { if (h[i] !== c) sh.getRange(1, i + 1).setValue(c); });
+}
+/** Adds a named column if missing. Returns its 1-based position. */
+function addColumn_(name, col) {
+  var sh = sh_(name), v = sh.getDataRange().getDisplayValues(), h = v[0];
+  var i = h.indexOf(col);
+  if (i >= 0) return i + 1;
+  var n = h.filter(String).length + 1;
+  sh.getRange(1, n).setValue(col);
+  return n;
+}
+/** Time-driven trigger (installed by setup): runs the In-Transit check just after midnight. */
+function nightlySweep() { sweepTransit_(true); }
 
 // ---------------------------------------------------------------- authorisation framework
 
@@ -163,7 +226,7 @@ function apiAuthRequest_(req, ctx) {
     var id = 'REQ-' + pad_(n, 4);
     var summary = ACTION_NAMES[action] + ': ' + summary_(action, payload, ctx.loc) + ' — ' + dry.why.join('; ');
     appendRows_('AUTH_Requests', [[id, now_(), ctx.user.code, ctx.loc.type + '|' + ctx.loc.code, action, String(dry.need), summary, reason,
-      JSON.stringify(payload), 'Pending', '', '', '', '']]);
+      JSON.stringify(payload), 'Pending', '', '', '', '', locDept_(ctx.loc)]]);
     return { ok: true, requested: true, reqId: id, need: dry.need, needName: LEVEL_NAMES[dry.need], summary: summary };
   });
 }
@@ -172,11 +235,12 @@ function apiAuthRequest_(req, ctx) {
 function apiInbox_(req, ctx) {
   var lvl = Number(ctx.user.access);
   if (lvl < 2) return { ok: false, error: 'The Inbox is for supervisors and managers' };
-  var rows = authRows_();
-  var pending = rows.filter(function (r) { return r.Status === 'Pending' && Number(r.Need_Level) <= lvl && r.Requested_By !== ctx.user.code; });
+  var rows = authRows_(), myDept = userDept_(ctx.user.code);
+  var pending = rows.filter(function (r) { return r.Status === 'Pending' && Number(r.Need_Level) <= lvl && r.Requested_By !== ctx.user.code && deptOk_(r, lvl, myDept); });
   var decided = rows.filter(function (r) { return r.Decided_By === ctx.user.code; }).slice(-10).reverse();
   var waitingHigher = rows.filter(function (r) { return r.Status === 'Pending' && Number(r.Need_Level) > lvl; }).length;
-  return { ok: true, pending: pending.map(reqOut_), decided: decided.map(reqOut_), waitingHigher: waitingHigher };
+  var otherDept = rows.filter(function (r) { return r.Status === 'Pending' && Number(r.Need_Level) <= lvl && !deptOk_(r, lvl, myDept); }).length;
+  return { ok: true, pending: pending.map(reqOut_), decided: decided.map(reqOut_), waitingHigher: waitingHigher, otherDept: otherDept, dept: myDept };
 }
 
 function apiMyRequests_(req, ctx) {
@@ -206,11 +270,17 @@ function apiAuthDecide_(req, ctx) {
   if (o.Status !== 'Pending') return { ok: false, error: o.REQ_ID + ' is ' + o.Status };
   if (o.Requested_By === approver.code) return { ok: false, error: 'You cannot decide your own request' };
   if (Number(o.Need_Level) > lvl) return { ok: false, error: o.REQ_ID + ' needs Level ' + o.Need_Level + ' (' + LEVEL_NAMES[o.Need_Level] + ')' };
+  if (!deptOk_(o, lvl, userDept_(approver.code))) return { ok: false, error: o.REQ_ID + ' is for the ' + o.Dept + ' Manager' };
   var note = String(req.note || '').trim();
   var sh = sh_('AUTH_Requests');
   if (!req.approve) {
-    sh.getRange(r.row, 10, 1, 5).setValues([['Rejected', approver.code, now_(), note, '']]);
+    sh.getRange(r.row, 10, 1, 5).setValues([['Rejected', approver.code, now_(), note, o.Action === 'returnToSource' ? 'Left as Lost in Transit' : '']]);
     return { ok: true, reqId: o.REQ_ID, status: 'Rejected' };
+  }
+  if (o.Action === 'returnToSource') {
+    var rs = withLock_(function () { return returnToSource_(JSON.parse(o.Payload || '{}'), approver, o.REQ_ID, note); });
+    sh.getRange(r.row, 10, 1, 5).setValues([[rs.ok ? 'Approved' : 'Failed', approver.code, now_(), note, rs.ok ? 'Returned · EVT ' + rs.evtIds.join(', ') + (rs.skipped.length ? ' · skipped ' + rs.skipped.join('; ') : '') : String(rs.error).slice(0, 400)]]);
+    return rs.ok ? merge_(rs, { reqId: o.REQ_ID, status: 'Approved' }) : { ok: false, reqId: o.REQ_ID, status: 'Failed', error: rs.error };
   }
   var requester = userByCode_(o.Requested_By);
   var lp = String(o.Location).split('|');
@@ -249,14 +319,15 @@ function expireOld_(rows, nums) {
   var hrs = Number(config_('Auth_Expiry_Hours')) || 24;
   var limit = Utilities.formatDate(new Date(Date.now() - hrs * 3600000), TZ, 'yyyy-MM-dd HH:mm:ss');
   rows.forEach(function (o, i) {
-    if (o.Status === 'Pending' && o.Created_At < limit) {
+    if (o.Status === 'Pending' && o.Requested_By !== 'SYSTEM' && o.Created_At < limit) {
       o.Status = 'Expired';
       sh_('AUTH_Requests').getRange(nums[i], 10, 1, 3).setValues([['Expired', '', now_()]]);
     }
   });
 }
 function reqOut_(o) {
-  return { reqId: o.REQ_ID, created: o.Created_At, by: o.Requested_By, byName: (userByCode_(o.Requested_By) || {}).USR_Name || o.Requested_By,
+  return { reqId: o.REQ_ID, created: o.Created_At, by: o.Requested_By, dept: o.Dept || '',
+    byName: o.Requested_By === 'SYSTEM' ? 'System (midnight In-Transit check)' : (userByCode_(o.Requested_By) || {}).USR_Name || o.Requested_By,
     location: String(o.Location).split('|')[1] || '', action: o.Action, actionName: ACTION_NAMES[o.Action] || o.Action,
     need: Number(o.Need_Level), summary: o.Summary, reason: o.Reason, status: o.Status, decidedBy: o.Decided_By,
     decidedAt: o.Decided_At, note: o.Decision_Note, result: o.Result };
@@ -275,6 +346,9 @@ function summary_(action, p, loc) {
     case 'unpack': return p.code + ' at ' + loc.code;
     case 'repack': return p.bun24 + ' at ' + loc.code + ((p.pipes || []).length ? ' (' + p.pipes.length + ' pipes)' : '');
     case 'locationCorrect': return p.code + ' found at ' + loc.code;
+    case 'receiveTransfer': return n + ' package(s) received at ' + loc.code;
+    case 'receiveAll': return 'all remaining packages on ' + p.trn + ' at ' + loc.code;
+    case 'cancelTransfer': return p.trn + ' at ' + loc.code;
     case 'closePackage': return p.bun24 + ' at ' + loc.code;
   }
   return '';
@@ -345,7 +419,7 @@ function apiPing_() {
 
 function apiMasters_() {
   var users = readTable_('USR_Master').filter(isActive_('USR_Active')).map(function (u) {
-    return { code: u.USR_Code, name: u.USR_Name, role: u.USR_Role, access: u.USR_Access };   // never send PINs
+    return { code: u.USR_Code, name: u.USR_Name, role: u.USR_Role, access: u.USR_Access, dept: u.USR_Dept || '' };   // never send PINs
   });
   return {
     ok: true,
@@ -587,7 +661,7 @@ function apiReserveLabels_(req, ctx) {
 
 // ---------------------------------------------------------------- stock modules (MOD003-MOD008)
 
-var IN_STOCK = { 'Produced': 1, 'Packed': 1, 'Transferred': 1 };
+var IN_STOCK = { 'Produced': 1, 'Packed': 1, 'Received': 1, 'Transferred': 1 };   // Transferred: v0.3 records only
 
 /** Package or pipe summary for a scanned code (used while building a scan session). */
 function apiInfo_(req) {
@@ -611,7 +685,11 @@ function apiInfo_(req) {
   return out;
 }
 
-/** MOD003 Transfer: move intact packages from here to another company location. */
+/**
+ * MOD003 Transfer (dispatch). Packages leave here and go In Transit on a Transfer Note.
+ * They reach the destination's stock only on Receive Transfer.
+ * req: { clientUUID, dest, codes, noteType: 'Trip' | 'Day', vehicle, docRef }
+ */
 function apiTransfer_(req, ctx) {
   var ns = needStorage_(ctx, 'Transfer'); if (ns) return ns;
   return withLock_(function () {
@@ -621,6 +699,7 @@ function apiTransfer_(req, ctx) {
     var dest = whsByCode_(req.dest);
     if (!dest) return fail_(['Choose a destination location']);
     if (dest.WHS_Code === here) return fail_(['The destination is where you are logged in (' + here + ')']);
+    var noteType = req.noteType === 'Day' ? 'Day' : 'Trip';
     var codes = uniqueCodes_(req.codes);
     if (!codes.length) return fail_(['No packages scanned']);
     var errors = [], needs = [], pk = [];
@@ -629,6 +708,7 @@ function apiTransfer_(req, ctx) {
       var label = 'Package ' + (i + 1) + ' (' + c + ')';
       if (!k) return errors.push(label + ' is not in the system');
       var st = k.obj.Current_Status;
+      var tb = transitBlock_(k.obj); if (tb) return errors.push(label + ': ' + tb);
       if (st === 'Sold') return errors.push(label + ' is already sold');
       if (st === 'Unpacked') return errors.push(label + ' is no longer active (unpacked)');
       if (!IN_STOCK[st] && st !== 'Return Received') return errors.push(label + ' has status ' + st);
@@ -640,11 +720,271 @@ function apiTransfer_(req, ctx) {
     });
     if (errors.length) return fail_(errors);
     var g = gate_(ctx, req, needs); if (g) return g;
-    var when = now_();
-    var res = writeEvents_(pk, { event: 'Transferred', to: dest.WHS_Code, when: when, ctx: ctx, req: req,
-      sys: function (k) { return k.obj.Current_Where !== here ? 'Scanned at ' + here + ', recorded at ' + k.obj.Current_Where : ''; } });
-    return { ok: true, event: 'Transferred', from: here, where: dest.WHS_Code, whereName: dest.WHS_Name, count: pk.length, pieces: res.pieces, evtIds: res.ids, when: when, authBy: ctx.authBy };
+    var when = now_(), today = when.slice(0, 10);
+    // Day note: one open note per route per day; Trip note: a new note for this load.
+    var hdr = null;
+    if (noteType === 'Day') {
+      hdr = readTableRows_('TRF_Header').filter(function (h) {
+        return h.Note_Type === 'Day' && h.From_Where === here && h.To_Where === dest.WHS_Code && h.Note_Date === today && h.Status !== 'Cancelled' && !h.Closed_At;
+      })[0] || null;
+    }
+    var trn;
+    if (hdr) trn = hdr.TRN_No;
+    else {
+      trn = 'TRN-' + pad_(nextCounter_('Next_TRN_ID', 1), 6);
+      appendRows_('TRF_Header', [[trn, noteType, here, dest.WHS_Code, today, when, ctx.user.code, String(req.vehicle || ''), String(req.docRef || ''),
+        'In transit', noteType === 'Trip' ? when : '', 0, 0, when]]);
+    }
+    var prev = pk.map(function (k) { return k.obj.Current_Status; });
+    var res = writeEvents_(pk, { event: 'Transfer Dispatched', to: dest.WHS_Code, when: when, ctx: ctx, req: req, status: 'In Transit', keepWhere: true,
+      transit: { no: trn, to: dest.WHS_Code },
+      sys: function (k) {
+        return [trn + ' (' + noteType + ' note)', req.vehicle ? 'Vehicle ' + req.vehicle : '',
+          k.obj.Current_Where !== here ? 'Scanned at ' + here + ', recorded at ' + k.obj.Current_Where : ''].filter(String).join(' · ');
+      } });
+    appendRows_('TRF_Line', pk.map(function (k, i) {
+      return [trn, k.obj.BUN_QR24, 'In Transit', prev[i], Number(k.obj.Current_Qty), when, ctx.user.code, res.ids[i], '', '', '', '', ''];
+    }));
+    var h = refreshNote_(trn);
+    return { ok: true, event: 'Transfer Dispatched', trn: trn, noteType: noteType, addedToDayNote: !!hdr, noteLines: h.Lines,
+      from: here, where: dest.WHS_Code, whereName: dest.WHS_Name, count: pk.length, pieces: res.pieces, evtIds: res.ids, when: when, authBy: ctx.authBy };
   });
+}
+
+/** Why a package in transit or lost in transit cannot be used by another action (empty when it can). */
+function transitBlock_(o) {
+  if (o.Current_Status === 'In Transit') return 'is in transit on ' + o.Transfer_No + ' to ' + o.Transit_To + '. Receive it with Receive Transfer at ' + o.Transit_To;
+  if (o.Current_Status === 'Lost in Transit') {
+    var ln = trfLine_(o.Transfer_No, o.BUN_QR24);
+    return 'was recorded Lost in Transit on ' + o.Transfer_No + (ln && ln.obj.Received_At ? ' on ' + ln.obj.Received_At.slice(0, 10) : '') +
+      '. Found here? Use Location Correction (Manager) to bring it back into stock';
+  }
+  return '';
+}
+
+/** Open Transfer Notes for this location: incoming (to receive here) and outgoing (sent from here, nothing received yet). */
+function apiOpenTransfers_(req, ctx) {
+  if (!ctx.loc || ctx.loc.type !== 'S') return { ok: true, incoming: [], outgoing: [] };
+  var here = ctx.loc.code;
+  var hdrs = readTableRows_('TRF_Header'), lines = readTableRows_('TRF_Line');
+  var pk = {}; readTableRows_('BUN_Package').forEach(function (p) { pk[p.BUN_QR24] = p; });
+  var byNote = {};
+  lines.forEach(function (l) { (byNote[l.TRN_No] = byNote[l.TRN_No] || []).push(l); });
+  function out(h) {
+    var ls = byNote[h.TRN_No] || [];
+    return { trn: h.TRN_No, type: h.Note_Type, from: h.From_Where, to: h.To_Where, date: h.Note_Date, created: h.Created_At, by: h.Created_By,
+      vehicle: h.Vehicle, docRef: h.Doc_Ref, status: h.Status, open: h.Note_Type === 'Day' && !h.Closed_At,
+      lines: ls.length, received: ls.filter(function (l) { return /^Received|^Diverted/.test(l.Line_Status); }).length,
+      pending: ls.filter(function (l) { return l.Line_Status === 'In Transit'; }).map(function (l) {
+        var p = pk[l.BUN_QR24] || {};
+        return { bun24: l.BUN_QR24, bun15: p.BUN_QR15 || '', sku: p.SKU_Code || '', qty: l.Qty, type: String(p.PKG_Type || '').replace(/^\d = /, ''), since: l.Dispatched_At };
+      }) };
+  }
+  var incoming = hdrs.filter(function (h) { return h.To_Where === here; }).map(out).filter(function (n) { return n.pending.length; });
+  var outgoing = hdrs.filter(function (h) { return h.From_Where === here; }).map(out).filter(function (n) { return n.pending.length && n.received === 0; });
+  return { ok: true, here: here, incoming: incoming.reverse(), outgoing: outgoing.reverse() };
+}
+
+/**
+ * Receive Transfer: packages scanned at the destination leave In Transit and join this location's stock.
+ * A package addressed elsewhere can be received here only as a diverted receipt (Supervisor).
+ * req: { clientUUID, codes }
+ */
+function apiReceiveTransfer_(req, ctx) {
+  var ns = needStorage_(ctx, 'Receive Transfer'); if (ns) return ns;
+  return withLock_(function () {
+    var dup = alreadySaved_(req.clientUUID);
+    if (dup) return dup;
+    var here = ctx.loc.code;
+    var codes = uniqueCodes_(req.codes);
+    if (!codes.length) return fail_(['No packages scanned']);
+    var errors = [], needs = [], pk = [];
+    codes.forEach(function (c, i) {
+      var k = pkgByCode_(c);
+      var label = 'Package ' + (i + 1) + ' (' + c + ')';
+      if (!k) return errors.push(label + ' is not in the system');
+      var o = k.obj;
+      if (pk.some(function (x) { return x.obj.BUN_QR24 === o.BUN_QR24; })) return errors.push(label + ' was scanned twice (QR-24 and QR-15)');
+      if (o.Current_Status === 'Lost in Transit') return errors.push(label + ' ' + transitBlock_(o));
+      if (o.Current_Status !== 'In Transit') {
+        if (o.Current_Where === here) return errors.push(label + ' is already in stock here (' + o.Current_Status + ')');
+        return errors.push(label + ' is not on any transfer (recorded ' + o.Current_Status + ' at ' + o.Current_Where + '). If it is physically here, use Location Correction');
+      }
+      if (o.Transit_To !== here) need_(needs, 2, label + ' is addressed to ' + o.Transit_To + ' on ' + o.Transfer_No + '; receive it here instead (diverted)', true);
+      pk.push(k);
+    });
+    if (errors.length) return fail_(errors);
+    var g = gate_(ctx, req, needs); if (g) return g;
+    return receive_(pk, ctx, req, here, function (k) { return k.obj.Transit_To === here ? 'Scanned' : 'Diverted from ' + k.obj.Transit_To; });
+  });
+}
+
+/** Supervisor: receive every package still in transit on one note, without scanning. req: { clientUUID, trn } */
+function apiReceiveAll_(req, ctx) {
+  var ns = needStorage_(ctx, 'Receive Transfer'); if (ns) return ns;
+  return withLock_(function () {
+    var dup = alreadySaved_(req.clientUUID);
+    if (dup) return dup;
+    var here = ctx.loc.code, trn = String(req.trn || '');
+    var h = findRow_('TRF_Header', 1, trn);
+    if (!h) return fail_(['Transfer Note ' + trn + ' not found']);
+    if (h.obj.To_Where !== here) return fail_([trn + ' is addressed to ' + h.obj.To_Where + ', not ' + here]);
+    var pk = trfLines_(trn).filter(function (l) { return l.Line_Status === 'In Transit'; }).map(function (l) { return findRow_('BUN_Package', 1, l.BUN_QR24); })
+      .filter(function (k) { return k && k.obj.Current_Status === 'In Transit' && k.obj.Transfer_No === trn; });
+    if (!pk.length) return fail_(['Nothing left in transit on ' + trn]);
+    var needs = [];
+    need_(needs, 2, 'Receiving ' + pk.length + ' package(s) on ' + trn + ' without scanning needs a supervisor', false);
+    var g = gate_(ctx, req, needs); if (g) return g;
+    var who = ctx.authBy || ctx.user.code;
+    return receive_(pk, ctx, req, here, function () { return 'Not scanned (' + who + ')'; });
+  });
+}
+
+function receive_(pk, ctx, req, here, modeFn) {
+  var when = now_();
+  var modes = pk.map(modeFn), notes = pk.map(function (k) { return k.obj.Transfer_No; });
+  var res = writeEvents_(pk, { event: 'Transfer Received', to: here, when: when, ctx: ctx, req: req, status: 'Received', transit: { no: '', to: '' },
+    sys: function (k) { var i = pk.indexOf(k); return notes[i] + ' · ' + modes[i]; } });
+  var touched = {};
+  pk.forEach(function (k, i) {
+    var ln = trfLine_(notes[i], k.obj.BUN_QR24);
+    if (ln) sh_('TRF_Line').getRange(ln.row, 3, 1, 1).setValue(/^Diverted/.test(modes[i]) ? 'Diverted' : 'Received');
+    if (ln) sh_('TRF_Line').getRange(ln.row, 9, 1, 5).setValues([[when, ctx.user.code, res.ids[i], modes[i] + (ctx.authBy ? ' · auth ' + ctx.authBy : ''), here]]);
+    touched[notes[i]] = 1;
+  });
+  var noteOut = Object.keys(touched).map(function (t) { var h = refreshNote_(t); return { trn: t, status: h.Status, lines: h.Lines, received: h.Received }; });
+  return { ok: true, event: 'Transfer Received', where: here, whereName: ctx.loc.name, count: pk.length, pieces: res.pieces, evtIds: res.ids, when: when,
+    notes: noteOut, notScanned: modes.filter(function (m) { return /^Not scanned/.test(m); }).length,
+    diverted: modes.filter(function (m) { return /^Diverted/.test(m); }).length, authBy: ctx.authBy };
+}
+
+/** Source Supervisor cancels a note before anything on it is received: packages go back to source stock. */
+function apiCancelTransfer_(req, ctx) {
+  var ns = needStorage_(ctx, 'Cancel Transfer'); if (ns) return ns;
+  return withLock_(function () {
+    var dup = alreadySaved_(req.clientUUID);
+    if (dup) return dup;
+    var here = ctx.loc.code, trn = String(req.trn || '');
+    var h = findRow_('TRF_Header', 1, trn);
+    if (!h) return fail_(['Transfer Note ' + trn + ' not found']);
+    if (h.obj.From_Where !== here) return fail_([trn + ' was sent from ' + h.obj.From_Where + '. Cancel it there']);
+    var ls = trfLines_(trn);
+    if (ls.some(function (l) { return l.Line_Status !== 'In Transit'; })) return fail_([trn + ' cannot be cancelled: part of it has already been received or closed']);
+    var needs = [];
+    need_(needs, 2, 'Cancelling Transfer Note ' + trn + ' needs a supervisor', false);
+    var g = gate_(ctx, req, needs); if (g) return g;
+    var pk = ls.map(function (l) { return findRow_('BUN_Package', 1, l.BUN_QR24); });
+    var when = now_();
+    var res = writeEvents_(pk, { event: 'Transfer Cancelled', to: here, when: when, ctx: ctx, req: req, transit: { no: '', to: '' },
+      statusFn: function (k) { return ls[pk.indexOf(k)].Prev_Status || 'Received'; }, sys: function () { return trn + ' cancelled before receipt'; } });
+    ls.forEach(function (l) { sh_('TRF_Line').getRange(l._row, 3).setValue('Cancelled'); });
+    sh_('TRF_Header').getRange(h.row, 10, 1, 2).setValues([['Cancelled', h.obj.Closed_At || when]]);
+    refreshNote_(trn);
+    return { ok: true, event: 'Transfer Cancelled', trn: trn, where: here, count: pk.length, pieces: res.pieces, evtIds: res.ids, when: when, authBy: ctx.authBy };
+  });
+}
+
+/**
+ * Midnight rule. A bundle loaded on day D and still in transit at 00:00 on day D+2 becomes Lost in Transit
+ * (any check run on day T flags bundles dispatched before day T-1). Day notes from earlier days are closed.
+ * One Return to Source request per note goes to the destination department's Manager.
+ */
+function maybeSweep_() {
+  var props = PropertiesService.getScriptProperties();
+  if (props.getProperty('TRANSIT_SWEEP') === today_()) return;
+  sweepTransit_(false);
+}
+function sweepTransit_(force) {
+  return withLock_(function () {
+    var props = PropertiesService.getScriptProperties(), today = today_();
+    if (!force && props.getProperty('TRANSIT_SWEEP') === today) return { ok: true, skipped: true };
+    var cutoff = Utilities.formatDate(new Date(Date.now() - 24 * 3600000), TZ, 'yyyy-MM-dd');   // yesterday
+    var when = now_();
+    var hdrs = readTableRows_('TRF_Header');
+    hdrs.forEach(function (h) {
+      if (h.Note_Type === 'Day' && !h.Closed_At && h.Note_Date < today) sh_('TRF_Header').getRange(h._row, 11).setValue(h.Note_Date + ' 23:59:59');
+    });
+    var late = readTableRows_('TRF_Line').filter(function (l) { return l.Line_Status === 'In Transit' && l.Dispatched_At.slice(0, 10) < cutoff; });
+    var byNote = {}, loaded = {}, flagged = 0;
+    var sysCtx = { user: { code: 'SYSTEM' }, authBy: '', authRef: '' }, sysReq = { reason: '' };
+    late.forEach(function (l) {
+      var k = findRow_('BUN_Package', 1, l.BUN_QR24);
+      if (!k || k.obj.Current_Status !== 'In Transit' || k.obj.Transfer_No !== l.TRN_No) return;
+      var res = writeEvents_([k], { event: 'Lost in Transit', to: k.obj.Transit_To, when: when, ctx: sysCtx, req: sysReq, status: 'Lost in Transit', keepWhere: true,
+        sys: function () { return l.TRN_No + ' · loaded ' + l.Dispatched_At + ', not received by midnight of the next day'; } });
+      sh_('TRF_Line').getRange(l._row, 3).setValue('Lost in Transit');
+      sh_('TRF_Line').getRange(l._row, 9, 1, 5).setValues([[when, 'SYSTEM', res.ids[0], 'Flagged at midnight', '']]);
+      (byNote[l.TRN_No] = byNote[l.TRN_No] || []).push(l.BUN_QR24);
+      loaded[l.TRN_No] = loaded[l.TRN_No] && loaded[l.TRN_No] < l.Dispatched_At ? loaded[l.TRN_No] : l.Dispatched_At;
+      flagged++;
+    });
+    Object.keys(byNote).forEach(function (trn) {
+      var h = refreshNote_(trn);
+      var dept = whsDept_(readTable_('WHS_Master').filter(function (w) { return w.WHS_Code === h.To_Where; })[0]);
+      var id = 'REQ-' + pad_(nextCounter_('Next_AUTH_ID', 1), 4);
+      appendRows_('AUTH_Requests', [[id, when, 'SYSTEM', 'S|' + h.To_Where, 'returnToSource', '3',
+        'Return to Source: ' + byNote[trn].length + ' package(s) on ' + trn + ' (' + h.From_Where + ' → ' + h.To_Where + ', loaded ' + loaded[trn].slice(0, 16) +
+        ') not received and now Lost in Transit. Approve to put them back into ' + h.From_Where + ' stock; reject to leave them lost.',
+        'Not received by midnight of the day after loading', JSON.stringify({ trn: trn, codes: byNote[trn] }), 'Pending', '', '', '', '', dept]]);
+    });
+    hdrs.forEach(function (h) { if (h.Note_Type === 'Day' && h.Note_Date < today && !byNote[h.TRN_No]) refreshNote_(h.TRN_No); });
+    props.setProperty('TRANSIT_SWEEP', today);
+    return { ok: true, flagged: flagged, notes: Object.keys(byNote) };
+  });
+}
+
+/** Manager approved Return to Source: lost packages go back into the source's stock with their earlier status. */
+function returnToSource_(p, approver, reqId, note) {
+  var trn = String(p.trn || ''), h = findRow_('TRF_Header', 1, trn);
+  if (!h) return { ok: false, error: trn + ' not found' };
+  var pk = [], skipped = [], prev = [];
+  (p.codes || []).forEach(function (c) {
+    var k = findRow_('BUN_Package', 1, c), ln = trfLine_(trn, c);
+    if (!k || !ln) return skipped.push(c + ' not found');
+    if (k.obj.Current_Status !== 'Lost in Transit' || k.obj.Transfer_No !== trn) return skipped.push(c + ' is now ' + k.obj.Current_Status + ' at ' + k.obj.Current_Where);
+    pk.push(k); prev.push(ln);
+  });
+  if (!pk.length) return { ok: false, error: 'Nothing to return: ' + skipped.join('; ') };
+  var ctx = { user: { code: approver.code }, authBy: approver.code, authRef: reqId }, when = now_();
+  var res = writeEvents_(pk, { event: 'Returned to Source', to: h.obj.From_Where, when: when, ctx: ctx, req: { reason: note ? 'Manager: ' + note : '' },
+    transit: { no: '', to: '' }, statusFn: function (k) { return prev[pk.indexOf(k)].obj.Prev_Status || 'Received'; },
+    sys: function () { return trn + ' · not received at ' + h.obj.To_Where + '; returned to ' + h.obj.From_Where + ' stock'; } });
+  prev.forEach(function (ln) { sh_('TRF_Line').getRange(ln.row, 3).setValue('Returned to Source'); });
+  refreshNote_(trn);
+  return { ok: true, event: 'Returned to Source', trn: trn, where: h.obj.From_Where, count: pk.length, pieces: res.pieces, evtIds: res.ids, when: when, skipped: skipped };
+}
+
+/** Recount a note's lines and set its status. */
+function refreshNote_(trn) {
+  var h = findRow_('TRF_Header', 1, trn);
+  var ls = trfLines_(trn), n = function (re) { return ls.filter(function (l) { return re.test(l.Line_Status); }).length; };
+  var recd = n(/^(Received|Diverted)$/), transit = n(/^In Transit$/), lost = n(/^Lost in Transit$/), cancelled = n(/^Cancelled$/);
+  var st;
+  if (cancelled === ls.length && ls.length) st = 'Cancelled';
+  else if (lost) st = 'Short – with Manager';
+  else if (!transit) st = recd === ls.length - cancelled ? 'Received' : 'Closed with shortage';
+  else st = recd ? 'Partly received' : 'In transit';
+  if (h.obj.Status === 'Cancelled') st = 'Cancelled';
+  sh_('TRF_Header').getRange(h.row, 10).setValue(st);
+  sh_('TRF_Header').getRange(h.row, 12, 1, 3).setValues([[ls.length, recd, now_()]]);
+  h.obj.Status = st; h.obj.Lines = ls.length; h.obj.Received = recd;
+  return h.obj;
+}
+function trfLines_(trn) { return filterRows_('TRF_Line', 1, trn); }
+function trfLine_(trn, bun) {
+  var l = trfLines_(trn).filter(function (x) { return x.BUN_QR24 === bun; }).pop();
+  return l ? { row: l._row, obj: l } : null;
+}
+/** Like readTable_ but keeps the sheet row number in _row. */
+function readTableRows_(name) {
+  var v = sh_(name).getDataRange().getDisplayValues();
+  var h = v.shift() || [];
+  var out = [];
+  v.forEach(function (r, i) {
+    if (r.join('') === '') return;
+    var o = { _row: i + 2 }; h.forEach(function (k, j) { o[k] = r[j]; }); out.push(o);
+  });
+  return out;
 }
 
 /** MOD004 Sales: packages leave here for a customer. */
@@ -667,6 +1007,7 @@ function apiSell_(req, ctx) {
       if (st === 'Sold') return errors.push(label + ' is already sold');
       if (st === 'Unpacked') return errors.push(label + ' is no longer active (unpacked)');
       if (st === 'Return Received') return errors.push(label + ' is a return awaiting inspection. Transfer it back into stock first');
+      var tb = transitBlock_(k.obj); if (tb) return errors.push(label + ' ' + tb);
       if (!IN_STOCK[st]) return errors.push(label + ' has status ' + st);
       if (pk.some(function (x) { return x.obj.BUN_QR24 === k.obj.BUN_QR24; })) return errors.push(label + ' was scanned twice (QR-24 and QR-15)');
       if (k.obj.Current_Where !== here) need_(needs, 2, label + ' is recorded at ' + k.obj.Current_Where + ', not ' + here, true);
@@ -722,6 +1063,7 @@ function apiUnpack_(req, ctx) {
     var st = k.obj.Current_Status;
     if (st === 'Unpacked') return fail_(['Package is already unpacked']);
     if (st === 'Sold') return fail_(['Package is with the customer. Receive it first using Returns.']);
+    var tb = transitBlock_(k.obj); if (tb) return fail_(['Package ' + tb]);
     var needs = [];
     need_(needs, 2, 'Unpacking needs a supervisor', false);
     if (k.obj.Current_Where !== here) need_(needs, 2, 'Package is recorded at ' + k.obj.Current_Where + ', not ' + here, true);
@@ -816,16 +1158,23 @@ function apiLocationCorrect_(req, ctx) {
     var st = k.obj.Current_Status;
     if (st === 'Sold') return fail_(['Package is recorded as sold to ' + k.obj.Current_Where + '. Use Returns, not Location Correction.']);
     if (st === 'Unpacked') return fail_(['Package was unpacked. It cannot be corrected.']);
-    if (!IN_STOCK[st] && st !== 'Return Received') return fail_(['Package has status ' + st]);
-    if (k.obj.Current_Where === here) return fail_(['Package is already recorded at ' + here + '. No correction needed.']);
+    if (st === 'In Transit') return fail_(['Package is in transit on ' + k.obj.Transfer_No + ' to ' + k.obj.Transit_To + '. ' +
+      (k.obj.Transit_To === here ? 'Receive it with Receive Transfer.' : 'Receive it here with Receive Transfer (diverted receipt, Supervisor).')]);
+    var lost = st === 'Lost in Transit';
+    if (!lost && !IN_STOCK[st] && st !== 'Return Received') return fail_(['Package has status ' + st]);
+    if (!lost && k.obj.Current_Where === here) return fail_(['Package is already recorded at ' + here + '. No correction needed.']);
+    var ln = lost ? trfLine_(k.obj.Transfer_No, k.obj.BUN_QR24) : null;
     var needs = [];
-    need_(needs, 3, 'Correct location of ' + k.obj.BUN_QR24 + ' from ' + k.obj.Current_Where + ' (recorded) to ' + here + ' (found)', true);
+    need_(needs, 3, lost ? 'Bring ' + k.obj.BUN_QR24 + ' back into stock at ' + here + ': it was recorded Lost in Transit on ' + k.obj.Transfer_No +
+      ' (' + k.obj.Current_Where + ' → ' + k.obj.Transit_To + ')' : 'Correct location of ' + k.obj.BUN_QR24 + ' from ' + k.obj.Current_Where + ' (recorded) to ' + here + ' (found)', true);
     var g = gate_(ctx, req, needs); if (g) return g;
-    var when = now_(), was = k.obj.Current_Where;
-    var res = writeEvents_([k], { event: 'Location Corrected', to: here, when: when, ctx: ctx, req: req, keepStatus: true,
-      sys: function () { return 'Expected at ' + was + ', found at ' + here; } });
+    var when = now_(), was = k.obj.Current_Where, trn = k.obj.Transfer_No;
+    var newStatus = lost ? (ln && ln.obj.Prev_Status) || 'Received' : st;
+    var res = writeEvents_([k], { event: 'Location Corrected', to: here, when: when, ctx: ctx, req: req, status: newStatus, transit: lost ? { no: '', to: '' } : null,
+      sys: function () { return lost ? 'Lost in Transit on ' + trn + ', found at ' + here : 'Expected at ' + was + ', found at ' + here; } });
+    if (ln) { sh_('TRF_Line').getRange(ln.row, 3).setValue('Found at ' + here); refreshNote_(trn); }
     return { ok: true, event: 'Location Corrected', from: was, where: here, whereName: ctx.loc.name, count: 1, pieces: Number(k.obj.Current_Qty),
-             evtIds: res.ids, when: when, bun24: k.obj.BUN_QR24, status: st, authBy: ctx.authBy };
+             evtIds: res.ids, when: when, bun24: k.obj.BUN_QR24, status: newStatus, wasLost: lost, trn: lost ? trn : '', authBy: ctx.authBy };
   });
 }
 
@@ -877,7 +1226,20 @@ function apiDashboard_() {
   var prodToday = group(ev.filter(function (e) { return e.Event === 'Produced' && e.When.slice(0, 10) === today; }), function (e) {
     return e.From_Where + '|' + (pkgSku[e.BUN_QR24] || '');
   }, function (e) { return e.Item_Qty; });
-  var transfers = group(ev.filter(function (e) { return e.Event === 'Transferred'; }), function (e) { return e.From_Where + ' → ' + e.To_Where; }, function (e) { return e.Item_Qty; });
+  var transfers = group(ev.filter(function (e) { return e.Event === 'Transfer Dispatched' || e.Event === 'Transferred'; }), function (e) { return e.From_Where + ' → ' + e.To_Where; }, function (e) { return e.Item_Qty; });
+  var nowMs = Date.now();
+  var transitRows = pk.filter(function (r) { return r.Current_Status === 'In Transit'; });
+  var inTransit = group(transitRows, function (r) {
+    var hrs = (nowMs - parseLocal_(r.Last_Event_When)) / 3600000;
+    return r.Current_Where + ' → ' + r.Transit_To + '|' + (hrs < 24 ? 'Under 24 h' : 'Over 24 h');
+  }, function (r) { return r.Current_Qty; });
+  var lost = pk.filter(function (r) { return r.Current_Status === 'Lost in Transit'; }).map(function (r) {
+    return { bun24: r.BUN_QR24, sku: r.SKU_Code, qty: r.Current_Qty, trn: r.Transfer_No, route: r.Current_Where + ' → ' + r.Transit_To, since: r.Last_Event_When };
+  });
+  var found = ev.filter(function (e) { return e.Event === 'Location Corrected' && /^Lost in Transit on/.test(e.Reason); }).slice(-10).reverse();
+  var notes = readTable_('TRF_Header').slice(-15).reverse().map(function (h) {
+    return { trn: h.TRN_No, type: h.Note_Type, route: h.From_Where + ' → ' + h.To_Where, date: h.Note_Date, lines: h.Lines, received: h.Received, status: h.Status, open: h.Note_Type === 'Day' && !h.Closed_At };
+  });
   var sales = group(ev.filter(function (e) { return e.Event === 'Sold'; }), function (e) { return e.To_Where; }, function (e) { return e.Item_Qty; });
   var corrections = ev.filter(function (e) { return e.Event === 'Location Corrected'; }).slice(-10).reverse();
   var authorised = ev.filter(function (e) { return e.Auth_By; }).length;
@@ -887,6 +1249,7 @@ function apiDashboard_() {
   var loose = Object.keys(seen).filter(function (p) { return !active[p]; }).length;
   var recent = ev.slice(-15).reverse();
   return { ok: true, today: today, status: status, stock: stock, productionToday: prodToday, transfers: transfers, sales: sales,
+           inTransit: inTransit, lost: lost, found: found, notes: notes,
            corrections: corrections, authorisedEvents: authorised, pendingRequests: pendingReq,
            pipes: { total: Object.keys(seen).length, inPackages: Object.keys(active).length, loose: loose },
            recent: recent, skuName: skuName, placeName: placeName };
@@ -924,6 +1287,21 @@ function whsByCode_(code) {
 function userByCode_(code) {
   return readTable_('USR_Master').filter(function (r) { return r.USR_Code === code; })[0] || null;
 }
+/** Department of a location: WHS_Dept, else WIP Store / machine = Production, other storage = Supply Chain. */
+function locDept_(loc) {
+  if (!loc) return '';
+  if (loc.type === 'M') return 'Production';
+  var w = readTable_('WHS_Master').filter(function (x) { return x.WHS_Code === loc.code; })[0];
+  return whsDept_(w);
+}
+function whsDept_(w) {
+  if (!w) return '';
+  if (DEPTS.indexOf(String(w.WHS_Dept || '').trim()) >= 0) return String(w.WHS_Dept).trim();
+  return w.WHS_Type === 'WIP Store' ? 'Production' : 'Supply Chain';
+}
+function userDept_(code) { var u = userByCode_(code); return u ? String(u.USR_Dept || '').trim() : ''; }
+/** Managers see only their department's requests; a manager with no department sees all. Supervisors are not tied to a department. */
+function deptOk_(r, lvl, myDept) { return lvl < 3 || !myDept || !r.Dept || r.Dept === myDept; }
 /** One BUN_Event row. sys = system note; the user's reason (when given) is added after it. */
 function evRow_(id, uuid, n, bun, event, from, to, when, qty, ctx, req, sys) {
   var reason = String(req.reason || '').trim();
@@ -941,7 +1319,9 @@ function writeEvents_(pkgs, o) {
     pieces += itemQty;
     ids.push(first + i);
     var row = evRow_(first + i, o.req.clientUUID, i + 1, k.obj.BUN_QR24, o.event, k.obj.Current_Where, o.to, o.when, itemQty, o.ctx, o.req, o.sys ? o.sys(k) : '');
-    sh.getRange(k.row, 10, 1, 4).setValues([[o.keepStatus ? k.obj.Current_Status : o.event, o.to, qty, o.when]]);
+    var status = o.statusFn ? o.statusFn(k) : o.keepStatus ? k.obj.Current_Status : (o.status || o.event);
+    sh.getRange(k.row, 10, 1, 4).setValues([[status, o.keepWhere ? k.obj.Current_Where : o.to, qty, o.when]]);
+    if (o.transit) sh.getRange(k.row, 14, 1, 2).setValues([[o.transit.no, o.transit.to]]);
     return row;
   });
   appendRows_('BUN_Event', rows);
@@ -1113,6 +1493,10 @@ function skuByPart_() {
   var m = {};
   readTable_('SKU_Master').forEach(function (s) { m[s.ERP_Part] = s; });
   return m;
+}
+function parseLocal_(s) {   // 'yyyy-MM-dd HH:mm:ss' in IST -> ms
+  var m = /^(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)/.exec(String(s || ''));
+  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) - 5.5 * 3600000 : Date.now();
 }
 function now_() { return Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss'); }
 function today_(fmt) { return Utilities.formatDate(new Date(), TZ, fmt || 'yyyy-MM-dd'); }

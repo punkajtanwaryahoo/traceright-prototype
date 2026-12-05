@@ -58,6 +58,7 @@
       <button class="tile" data-go="lookup">Package / Pipe lookup<small>Scan any code to see its history</small></button>
       <button class="tile" data-go="pack" data-at="M">Primary Pack<small>Close a pipe bundle, fittings box or Agri pipe</small></button>
       <button class="tile" data-go="move" data-arg="transfer" data-at="S">Transfer<small>Move packages from here to another location</small></button>
+      <button class="tile" data-go="rcv" data-at="S">Receive Transfer<small>Scan in packages arriving here</small></button>
       <button class="tile" data-go="move" data-arg="sales" data-at="S">Sales<small>Load packages here for a customer</small></button>
       <button class="tile" data-go="ret" data-at="S" data-lvl="2">Returns<small>Receive a sold package back</small></button>
       <button class="tile" data-go="unp" data-at="S" data-lvl="2">Unpack<small>Open a package; pipes become loose</small></button>
@@ -119,6 +120,27 @@
     </div>
     <div style="height:10px"></div>
     <button class="ok" id="mv-save" disabled>Loading complete</button>
+  </section>
+
+  <!-- Receive Transfer -->
+  <section id="v-rcv" class="hidden">
+    <div class="row" style="margin-bottom:10px">
+      <button class="sec" data-go="home">← Home</button>
+      <button id="rc-cam">Start camera</button>
+    </div>
+    <div class="card here"></div>
+    <div id="rc-notes"></div>
+    <div id="rc-reader" class="reader"></div>
+    <div class="manual"><input id="rc-manual" class="mono" placeholder="or type / paste a package code"><button id="rc-manual-go">Add</button></div>
+    <div id="rc-msg"></div>
+    <div class="card" id="rc-list"></div>
+    <div class="row">
+      <button class="danger" id="rc-undo">Undo last</button>
+      <button class="sec" id="rc-refresh">Refresh list</button>
+    </div>
+    <div style="height:10px"></div>
+    <button class="ok" id="rc-save" disabled>Complete receipt</button>
+    <div id="rc-out" style="margin-top:16px"></div>
   </section>
 
   <!-- Returns -->

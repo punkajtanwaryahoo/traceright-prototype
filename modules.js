@@ -25,14 +25,14 @@
   }
   window.addEventListener('tr-view', function () {
     Object.keys(scanners).forEach(function (r) { var s = scanners[r]; if (s && s.running) s.stop(); });
-    ['mv-cam', 'rt-cam', 'up-cam', 'rp-cam', 'lc-cam'].forEach(function (id) { $(id).textContent = 'Start camera'; });
+    ['mv-cam', 'rt-cam', 'up-cam', 'rp-cam', 'lc-cam', 'rc-cam'].forEach(function (id) { $(id).textContent = 'Start camera'; });
   });
   function manual(input, btn, fn) { $(btn).onclick = function () { var v = $(input).value.trim(); if (v) { $(input).value = ''; fn(v); } }; }
 
   function pkgCard(p) {
     return kv([['Type', esc(p.PKG_Type.replace(/^\d = /, ''))], ['SKU', skuText(p.SKU_Code)], ['QR-24', code(p.BUN_QR24)],
       ['QR-15', p.BUN_QR15 ? code(p.BUN_QR15) : '<span class="muted">none</span>'],
-      ['Status', '<b>' + esc(p.Current_Status) + '</b> · ' + esc(placeName(p.Current_Where))], ['Quantity', esc(p.Current_Qty)], ['Last event', esc(p.Last_Event_When)]]);
+      ['Status', A.statusText(p)], ['Quantity', esc(p.Current_Qty)], ['Last event', esc(p.Last_Event_When)]]);
   }
   /** Offered whenever a package is recorded somewhere other than here. */
   function correctionButton(bun) {
@@ -58,7 +58,11 @@
       f += '<label for="mv-dest">Destination</label><select id="mv-dest"><option value="">Select destination</option>' + m.warehouses.filter(function (w) {
         return w.WHS_Code !== hereCode();
       }).map(function (w) { return '<option value="' + esc(w.WHS_Code) + '">' + esc(w.WHS_Code + ' · ' + w.WHS_Name) + '</option>'; }).join('') + '</select>';
-      f += '<label for="mv-doc">Transfer advice no. (optional)</label><input id="mv-doc" autocomplete="off">';
+      f += '<label>Transfer Note</label><div class="row"><label class="opt"><input type="radio" name="mv-nt" value="Trip" checked> Trip note<small>One load; closes when loading is complete</small></label>' +
+        '<label class="opt"><input type="radio" name="mv-nt" value="Day"> Day note<small>Rolling: every load on this route today, closes at midnight</small></label></div>';
+      f += '<div class="row"><div><label for="mv-veh">Vehicle no. (optional)</label><input id="mv-veh" autocomplete="off"></div>' +
+        '<div><label for="mv-doc">Transfer advice no. (optional)</label><input id="mv-doc" autocomplete="off"></div></div>';
+      f += '<p class="muted">Packages go <b>In Transit</b>. They join the destination\'s stock only when an operator there scans them in on <b>Receive Transfer</b>.</p>';
     } else {
       f += '<label for="mv-cst">Customer</label><select id="mv-cst"><option value="">Select customer</option>' + m.customers.map(function (c) {
         return '<option value="' + esc(c.code) + '">' + esc(c.name + ' · ' + c.city) + '</option>';
@@ -87,6 +91,8 @@
       if (mv.items.some(function (x) { return x.pkg.BUN_QR24 === k.BUN_QR24; })) { TRBeep('warn'); return msg('mv-msg', 'warn', 'This package is already in the list.'); }
       if (st === 'Sold') return bad('mv-msg', '<b>Already sold</b> to ' + esc(placeName(k.Current_Where)) + '.');
       if (st === 'Unpacked') return bad('mv-msg', '<b>Package no longer active</b> (unpacked).');
+      if (st === 'In Transit') return bad('mv-msg', '<b>In transit</b> on ' + code(k.Transfer_No) + ' to ' + esc(placeName(k.Transit_To)) + '. It must be received there first.');
+      if (st === 'Lost in Transit') { TRBeep('bad'); return msg('mv-msg', 'bad', '<b>Recorded Lost in Transit</b> on ' + code(k.Transfer_No) + ' (' + esc(k.Current_Where) + ' → ' + esc(k.Transit_To) + ').<br>Found here? It must come back into stock through a Location Correction first.' + correctionButton(k.BUN_QR24)); }
       if (st === 'Return Received' && mv.mode === 'sales') return bad('mv-msg', '<b>Return awaiting inspection.</b> Transfer it back into stock first.');
       if (mv.mode === 'transfer' && k.Current_Where === dest) return bad('mv-msg', 'Package is already at ' + esc(dest) + '.');
       var flags = [];
@@ -133,19 +139,143 @@
     if (sales) {
       body.customer = $('mv-cst').value; body.vehicle = $('mv-veh').value.trim();
       if (!body.customer) return bad('mv-msg', 'Choose the customer.');
-    } else body.dest = $('mv-dest').value;
+    } else {
+      body.dest = $('mv-dest').value; body.vehicle = $('mv-veh').value.trim();
+      body.noteType = (document.querySelector('input[name="mv-nt"]:checked') || {}).value || 'Trip';
+    }
     var n = mv.items.length;
-    if (!confirm((sales ? 'Record ' + n + ' package(s) as Sold to ' + placeName(body.customer) : 'Record transfer of ' + n + ' package(s) to ' + placeName(body.dest)) + '?')) return;
+    if (!confirm((sales ? 'Record ' + n + ' package(s) as Sold to ' + placeName(body.customer) : 'Dispatch ' + n + ' package(s) to ' + placeName(body.dest) + ' on a ' + body.noteType + ' note') + '?')) return;
     $('mv-save').disabled = true; msg('mv-msg', 'info', 'Saving…');
     var again = function () { startMove(mode); A.show('move'); };
     A.authCall(sales ? 'sell' : 'transfer', body, 60000).then(function (r) {
       $('mv-save').disabled = false;
       if (!r.ok) { if (A.notSaved(r, 'mv-msg', again)) return; return bad('mv-msg', '<b>Not saved.</b><br>' + errs(r)); }
       TRBeep('ok');
-      A.showResult('<div class="msg ok"><b>' + (sales ? 'Sold' : 'Transferred') + (r.duplicate ? ' (already saved earlier)' : '') + '</b></div>' +
-        '<div class="card">' + kv([['From', esc(placeName(r.from || hereCode()))], [sales ? 'Customer' : 'To', esc(r.whereName ? r.where + ' · ' + r.whereName : r.where)],
-          ['Packages', esc(r.count)], ['Pieces', esc(r.pieces)], ['Authorised by', authLine(r)], ['When', esc(r.when)], ['Events', esc((r.evtIds || []).join(', '))]]) + '</div>', again);
+      A.showResult('<div class="msg ok"><b>' + (sales ? 'Sold' : 'Dispatched · In Transit') + (r.duplicate ? ' (already saved earlier)' : '') + '</b></div>' +
+        '<div class="card">' + kv([['Transfer Note', r.trn ? '<b class="mono">' + esc(r.trn) + '</b> · ' + esc(r.noteType) + ' note' + (r.addedToDayNote ? ' (added to today\'s note, now ' + esc(r.noteLines) + ' packages)' : '') : ''],
+          ['From', esc(placeName(r.from || hereCode()))], [sales ? 'Customer' : 'To', esc(r.whereName ? r.where + ' · ' + r.whereName : r.where)],
+          ['Packages', esc(r.count)], ['Pieces', esc(r.pieces)], ['Authorised by', authLine(r)], ['When', esc(r.when)], ['Events', esc((r.evtIds || []).join(', '))]]) + '</div>' +
+        (sales ? '' : '<div class="msg info">The packages are now <b>In Transit</b>. ' + esc(r.where) + ' scans them in on <b>Receive Transfer</b>. Anything not received by midnight of the next day is flagged Lost in Transit.</div>'), again);
     }).catch(function (e) { $('mv-save').disabled = false; bad('mv-msg', esc(e.message) + '<br>Scans kept; tap again to retry. It will not be saved twice.'); });
+  };
+
+  // =========================================================== Receive Transfer (at the destination)
+  var rc = null;
+  function startReceive() {
+    rc = { uuid: TRApi.uuid(), items: [], notes: [], outgoing: [] };
+    $('rc-msg').innerHTML = ''; $('rc-out').innerHTML = '';
+    renderReceive(); loadNotes();
+  }
+  function loadNotes() {
+    $('rc-notes').innerHTML = '<div class="msg info">Loading open Transfer Notes…</div>';
+    TRApi.call('openTransfers', {}).then(function (r) {
+      if (!r.ok) return msg('rc-notes', 'bad', esc(r.error));
+      rc.notes = r.incoming; rc.outgoing = r.outgoing;
+      renderNotes(); renderOutgoing();
+    }).catch(function (e) { msg('rc-notes', 'bad', esc(e.message)); });
+  }
+  function scannedOn(trn) { return rc.items.filter(function (x) { return x.trn === trn; }).length; }
+  function renderNotes() {
+    if (!rc.notes.length) { $('rc-notes').innerHTML = '<div class="card"><h2>Arriving at ' + esc(hereCode()) + '</h2><p class="muted">Nothing in transit to this location.</p></div>'; return; }
+    $('rc-notes').innerHTML = '<div class="card"><h2>Arriving at ' + esc(hereCode()) + '</h2><p class="muted">Scan each package as it is unloaded. The note is found from the first package.</p>' +
+      rc.notes.map(function (n) {
+        var mine = scannedOn(n.trn), left = n.pending.length - mine;
+        return '<div class="note' + (rc.sel === n.trn ? ' sel' : '') + '" data-note="' + esc(n.trn) + '"><b class="mono">' + esc(n.trn) + '</b> · ' + esc(n.type) + ' note' + (n.open ? ' (open today)' : '') +
+          ' · from <b>' + esc(n.from) + '</b>' + (n.vehicle ? ' · ' + esc(n.vehicle) : '') +
+          '<div class="muted">Dispatched ' + esc(n.created) + ' · ' + n.received + ' of ' + n.lines + ' received · ' + n.pending.length + ' in transit' + (mine ? ' · <b>' + mine + ' scanned now</b>' : '') + '</div>' +
+          (rc.sel === n.trn ? '<ul class="list">' + n.pending.map(function (p) {
+            var got = rc.items.some(function (x) { return x.bun24 === p.bun24; });
+            return '<li><span class="mono">' + esc(p.bun24) + '</span><span>' + esc(p.type) + ' · ' + esc(p.sku) + ' · ' + esc(p.qty) + ' <span class="tag ' + (got ? 'ok">scanned' : 'pend">to scan') + '</span></span></li>';
+          }).join('') + '</ul><button class="sec" data-recall="' + esc(n.trn) + '">Receive all ' + left + ' remaining without scanning (Supervisor)</button>' : '') + '</div>';
+      }).join('') + '</div>';
+  }
+  function renderOutgoing() {
+    if (!rc.outgoing.length) { $('rc-out').innerHTML = ''; return; }
+    $('rc-out').innerHTML = '<div class="card"><h2>Sent from here, nothing received yet</h2><p class="muted">A supervisor can cancel a note that has not left. The packages go back into stock here.</p>' +
+      rc.outgoing.map(function (n) {
+        return '<div class="note"><b class="mono">' + esc(n.trn) + '</b> · ' + esc(n.type) + ' note to <b>' + esc(n.to) + '</b> · ' + n.lines + ' package(s) · ' + esc(n.created) +
+          '<div style="height:6px"></div><button class="danger" data-trncancel="' + esc(n.trn) + '">Cancel ' + esc(n.trn) + ' (Supervisor)</button></div>';
+      }).join('') + '</div>';
+  }
+  function receiveScan(c) {
+    var p = TR.parseQR(c);
+    if (!p.ok) return bad('rc-msg', '<b>Not a valid TraceRight code.</b> ' + code(c));
+    if (p.kind === 'PIPE_QR24') return bad('rc-msg', 'That is a pipe. Scan the package label (QR-24 or QR-15).');
+    msg('rc-msg', 'info', 'Checking ' + code(c) + '…');
+    TRApi.call('info', { code: c }).then(function (r) {
+      if (!r.ok) return bad('rc-msg', esc(r.error));
+      if (!r.found) return bad('rc-msg', '<b>Package not in the system.</b> ' + code(c));
+      var k = r.package, st = k.Current_Status;
+      if (rc.items.some(function (x) { return x.bun24 === k.BUN_QR24; })) { TRBeep('warn'); return msg('rc-msg', 'warn', 'Already scanned.'); }
+      if (st === 'Lost in Transit') { TRBeep('bad'); return msg('rc-msg', 'bad', '<b>Recorded Lost in Transit</b> on ' + code(k.Transfer_No) + ' (' + esc(k.Current_Where) + ' → ' + esc(k.Transit_To) + ').<br>It must come back into stock through a Location Correction.' + correctionButton(k.BUN_QR24)); }
+      if (st !== 'In Transit') {
+        if (k.Current_Where === hereCode()) return bad('rc-msg', 'Already in stock here (' + esc(st) + ').');
+        TRBeep('bad'); return msg('rc-msg', 'bad', '<b>Not on any transfer.</b> Recorded ' + esc(st) + ' at ' + esc(placeName(k.Current_Where)) + '. If it is physically here, it needs a Location Correction.' + correctionButton(k.BUN_QR24));
+      }
+      var away = k.Transit_To !== hereCode();
+      rc.items.push({ bun24: k.BUN_QR24, trn: k.Transfer_No, sku: k.SKU_Code, qty: k.Current_Qty, from: k.Current_Where, to: k.Transit_To, away: away });
+      rc.sel = k.Transfer_No;
+      if (away) { TRBeep('warn'); msg('rc-msg', 'warn', '<b>Added, but check:</b> addressed to <b>' + esc(placeName(k.Transit_To)) + '</b> on ' + code(k.Transfer_No) + '. Receiving it here is a diverted receipt and needs a supervisor.'); }
+      else good('rc-msg', 'Scanned · ' + code(k.Transfer_No) + ' · ' + esc(k.SKU_Code) + ' · qty ' + esc(k.Current_Qty));
+      renderReceive(); renderNotes();
+    }).catch(function (e) { bad('rc-msg', esc(e.message)); });
+  }
+  function renderReceive() {
+    var h = '<h2>' + rc.items.length + ' package' + (rc.items.length === 1 ? '' : 's') + ' scanned now</h2>';
+    h += rc.items.length ? '<ul class="list">' + rc.items.map(function (x, i) {
+      return '<li><span class="mono">' + (i + 1) + '. ' + esc(x.bun24) + '</span><span>' + esc(x.trn) + ' · from ' + esc(x.from) + ' ' +
+        (x.away ? '<span class="tag pend">for ' + esc(x.to) + '</span>' : '<span class="tag ok">for here</span>') + '</span></li>';
+    }).join('') + '</ul>' : '<p class="muted">Nothing scanned yet.</p>';
+    $('rc-list').innerHTML = h;
+    $('rc-save').disabled = !rc.items.length; $('rc-undo').disabled = !rc.items.length;
+  }
+  function receivedResult(r, again) {
+    TRBeep('ok');
+    A.showResult('<div class="msg ok"><b>Received at ' + esc(r.where) + (r.duplicate ? ' (already saved earlier)' : '') + '</b></div>' +
+      '<div class="card">' + kv([['Packages', esc(r.count)], ['Pieces', esc(r.pieces)],
+        ['Transfer Notes', (r.notes || []).map(function (n) { return '<span class="mono">' + esc(n.trn) + '</span> · ' + esc(n.status) + ' (' + n.received + ' of ' + n.lines + ')'; }).join('<br>')],
+        ['Not scanned', r.notScanned ? esc(r.notScanned) + ' (received by supervisor)' : ''], ['Diverted here', r.diverted ? esc(r.diverted) : ''],
+        ['Authorised by', authLine(r)], ['When', esc(r.when)], ['Events', esc((r.evtIds || []).join(', '))]]) + '</div>' +
+      '<div class="msg info">These packages are now in ' + esc(r.where) + ' stock.</div>', again);
+  }
+  document.addEventListener('click', function (e) {
+    var n = e.target.closest('[data-note]');
+    if (n && !e.target.closest('button')) { rc.sel = rc.sel === n.getAttribute('data-note') ? null : n.getAttribute('data-note'); renderNotes(); return; }
+    var b = e.target.closest('[data-recall]');
+    if (b) {
+      var trn = b.getAttribute('data-recall');
+      if (!confirm('Receive every package still in transit on ' + trn + ' without scanning? They will be marked "not scanned".')) return;
+      var again = function () { startReceive(); A.show('rcv'); };
+      A.authCall('receiveAll', { clientUUID: TRApi.uuid(), trn: trn }, 60000).then(function (r) {
+        if (!r.ok) { if (A.notSaved(r, 'rc-msg', again)) return; return bad('rc-msg', errs(r)); }
+        receivedResult(r, again);
+      }).catch(function (er) { bad('rc-msg', esc(er.message)); });
+      return;
+    }
+    var cx = e.target.closest('[data-trncancel]');
+    if (cx) {
+      var t = cx.getAttribute('data-trncancel');
+      if (!confirm('Cancel ' + t + '? Its packages go back into stock here.')) return;
+      A.authCall('cancelTransfer', { clientUUID: TRApi.uuid(), trn: t }, 60000).then(function (r) {
+        if (!r.ok) { if (A.notSaved(r, 'rc-msg', loadNotes)) return; return bad('rc-msg', errs(r)); }
+        good('rc-msg', '<b>' + esc(t) + ' cancelled.</b> ' + esc(r.count) + ' package(s) back in stock here.'); loadNotes();
+      }).catch(function (er) { bad('rc-msg', esc(er.message)); });
+    }
+  });
+  cam('rc-cam', 'rc-reader', receiveScan);
+  manual('rc-manual', 'rc-manual-go', receiveScan);
+  $('rc-undo').onclick = function () { rc.items.pop(); $('rc-msg').innerHTML = ''; renderReceive(); renderNotes(); if (scanners['rc-reader']) scanners['rc-reader'].forget(); };
+  $('rc-refresh').onclick = function () { $('rc-msg').innerHTML = ''; loadNotes(); };
+  $('rc-save').onclick = function () {
+    var n = rc.items.length;
+    if (!confirm('Record receipt of ' + n + ' package(s) at ' + hereCode() + '?')) return;
+    $('rc-save').disabled = true; msg('rc-msg', 'info', 'Saving…');
+    var again = function () { startReceive(); A.show('rcv'); };
+    A.authCall('receiveTransfer', { clientUUID: rc.uuid, codes: rc.items.map(function (x) { return x.bun24; }) }, 60000).then(function (r) {
+      $('rc-save').disabled = false;
+      if (!r.ok) { if (A.notSaved(r, 'rc-msg', again)) return; return bad('rc-msg', '<b>Not saved.</b><br>' + errs(r)); }
+      receivedResult(r, again);
+    }).catch(function (e) { $('rc-save').disabled = false; bad('rc-msg', esc(e.message) + '<br>Scans kept; tap again to retry. It will not be saved twice.'); });
   };
 
   // =========================================================== Returns (Level 2, or with authorisation)
@@ -363,12 +493,14 @@
       var k = r.package;
       if (k.Current_Status === 'Sold') return bad('lc-msg', '<b>Recorded as sold</b> to ' + esc(placeName(k.Current_Where)) + '. Use Returns, not Location Correction.');
       if (k.Current_Status === 'Unpacked') return bad('lc-msg', '<b>Package was unpacked.</b> It cannot be corrected.');
-      if (k.Current_Where === hereCode()) { TRBeep('ok'); $('lc-form').classList.add('hidden'); return msg('lc-msg', 'ok', 'Already recorded here (' + esc(hereCode()) + '). No correction needed.'); }
+      if (k.Current_Status === 'In Transit') return bad('lc-msg', '<b>In transit</b> on ' + code(k.Transfer_No) + ' to ' + esc(placeName(k.Transit_To)) + '. Use <b>Receive Transfer</b>' + (k.Transit_To === hereCode() ? '.' : ' (a supervisor can authorise receiving it here).'));
+      var lost = k.Current_Status === 'Lost in Transit';
+      if (!lost && k.Current_Where === hereCode()) { TRBeep('ok'); $('lc-form').classList.add('hidden'); return msg('lc-msg', 'ok', 'Already recorded here (' + esc(hereCode()) + '). No correction needed.'); }
       lc.pkg = k; TRBeep('warn');
-      msg('lc-msg', 'warn', elsewhereNote(k));
-      $('lc-form').innerHTML = '<h2>Correct the location</h2>' + pkgCard(k) +
-        kv([['Expected (recorded)', '<b>' + esc(placeName(k.Current_Where)) + '</b>'], ['Actual (found here)', '<b>' + esc(placeName(hereCode())) + '</b>']]) +
-        '<p class="muted">This is not a transfer. It records where the package really is. Status stays ' + esc(k.Current_Status) + '.' +
+      msg('lc-msg', 'warn', lost ? '<b>Recorded Lost in Transit</b> on ' + code(k.Transfer_No) + ' (' + esc(k.Current_Where) + ' → ' + esc(k.Transit_To) + ').' : elsewhereNote(k));
+      $('lc-form').innerHTML = '<h2>' + (lost ? 'Found: bring back into stock here' : 'Correct the location') + '</h2>' + pkgCard(k) +
+        kv([['Expected (recorded)', '<b>' + (lost ? 'Lost in Transit · ' + esc(k.Current_Where) + ' → ' + esc(k.Transit_To) : esc(placeName(k.Current_Where))) + '</b>'], ['Actual (found here)', '<b>' + esc(placeName(hereCode())) + '</b>']]) +
+        '<p class="muted">This is not a transfer. It records where the package really is. ' + (lost ? 'It goes back into stock here and can then be used normally.' : 'Status stays ' + esc(k.Current_Status) + '.') +
         (A.level() < 3 ? ' A manager must authorise it: on this phone, or from the Approvals inbox.' : '') + '</p>' +
         '<label for="lc-reason">Why is it here? (required)</label><textarea id="lc-reason" rows="2"></textarea>' +
         '<div style="height:12px"></div><button class="ok" id="lc-save">Record Location Corrected</button>';
@@ -397,7 +529,7 @@
   // =========================================================== Approvals inbox (Level 2 and 3)
   function reqCard(q, actions) {
     return '<div class="card req ' + esc(q.status) + '"><h2>' + esc(q.reqId) + ' · ' + esc(q.actionName) + ' <span class="tag">' + esc(q.status) + '</span></h2>' +
-      kv([['Needs', 'Level ' + esc(q.need) + ' · ' + esc(A.LEVEL[q.need])], ['Asked by', esc(q.byName) + ' at ' + esc(q.location)], ['When', esc(q.created)],
+      kv([['Needs', 'Level ' + esc(q.need) + ' · ' + esc(A.LEVEL[q.need]) + (q.dept && q.need >= 3 ? ' · ' + esc(q.dept) : '')], ['Asked by', esc(q.byName) + ' at ' + esc(q.location)], ['When', esc(q.created)],
         ['Request', esc(q.summary)], ['Reason', esc(q.reason)], ['Decided', q.decidedAt ? esc(A.userName(q.decidedBy)) + ' · ' + esc(q.decidedAt) : ''],
         ['Note', esc(q.note)], ['Result', esc(q.result)]]) + (actions || '') + '</div>';
   }
@@ -409,10 +541,11 @@
       if (!r.pending.length) h += '<p class="muted">Nothing to approve.</p>';
       h += r.pending.map(function (q) {
         return reqCard(q, '<label for="ib-note-' + esc(q.reqId) + '">Note (optional)</label><input id="ib-note-' + esc(q.reqId) + '" autocomplete="off">' +
-          '<div style="height:8px"></div><div class="row"><button class="ok" data-decide="' + esc(q.reqId) + '" data-ok="1">Approve</button>' +
-          '<button class="danger" data-decide="' + esc(q.reqId) + '">Reject</button></div>');
+          '<div style="height:8px"></div><div class="row"><button class="ok" data-decide="' + esc(q.reqId) + '" data-ok="1">' + (q.action === 'returnToSource' ? 'Return to Source' : 'Approve') + '</button>' +
+          '<button class="danger" data-decide="' + esc(q.reqId) + '">' + (q.action === 'returnToSource' ? 'Leave as lost' : 'Reject') + '</button></div>');
       }).join('');
       if (r.waitingHigher) h += '<p class="muted">' + r.waitingHigher + ' more request(s) need a manager.</p>';
+      if (r.otherDept) h += '<p class="muted">' + r.otherDept + ' request(s) are for the other department\'s manager.</p>';
       if (r.decided.length) h += '<h2 style="margin-top:16px">Recently decided by you</h2>' + r.decided.map(function (q) { return reqCard(q); }).join('');
       $('ib-out').innerHTML = h;
     }).catch(function (e) { msg('ib-out', 'bad', esc(e.message)); });
@@ -471,7 +604,12 @@
         var k = s.key.split('|'); return [pn(k[0]) + (k[2] === 'Awaiting inspection' ? ' (returns)' : ''), sn(k[1]), s.packages, s.pieces]; })) + '</div>';
       h += '<div class="card"><h2>Production today (' + esc(d.today) + ')</h2>' + table(['Machine', 'SKU', 'Packages', 'Pieces'], d.productionToday.map(function (s) {
         var k = s.key.split('|'); return [k[0], sn(k[1]), s.packages, s.pieces]; })) + '</div>';
-      h += '<div class="card"><h2>Transfers</h2>' + table(['From → To', 'Packages', 'Pieces'], d.transfers.map(function (s) { return [s.key, s.packages, s.pieces]; })) + '</div>';
+      h += '<div class="card"><h2>In transit</h2>' + table(['Route', 'Age', 'Packages', 'Pieces'], d.inTransit.map(function (s) { var k = s.key.split('|'); return [k[0], k[1], s.packages, s.pieces]; })) + '</div>';
+      h += '<div class="card"><h2>Transfer Notes (latest)</h2>' + table(['Note', 'Route', 'Status', 'Received', 'Packages'], d.notes.map(function (n) {
+        return [n.trn + ' · ' + n.type + (n.open ? ' (open)' : ''), n.route + ' · ' + n.date, n.status, n.received, n.lines]; })) + '</div>';
+      h += '<div class="card"><h2>Lost in Transit</h2>' + table(['Package', 'Note · route', 'Since', 'Pieces'], d.lost.map(function (l) { return [l.bun24, l.trn + ' · ' + l.route, l.since, l.qty]; })) +
+        (d.found.length ? '<h2 style="margin-top:10px">Found later</h2>' + A.timeline(d.found.slice(), true) : '') + '</div>';
+      h += '<div class="card"><h2>Transfers dispatched</h2>' + table(['From → To', 'Packages', 'Pieces'], d.transfers.map(function (s) { return [s.key, s.packages, s.pieces]; })) + '</div>';
       h += '<div class="card"><h2>Sales by customer</h2>' + table(['Customer', 'Packages', 'Pieces'], d.sales.map(function (s) { return [pn(s.key), s.packages, s.pieces]; })) + '</div>';
       h += '<div class="card"><h2>Location corrections (not transfers)</h2>' + (d.corrections.length ? A.timeline(d.corrections.slice(), true) : '<p class="muted">None.</p>') + '</div>';
       h += '<div class="card"><h2>Latest events</h2>' + A.timeline(d.recent.slice(), true) + '</div>';
@@ -484,6 +622,7 @@
   window.addEventListener('tr-enter', function (e) {
     var v = e.detail.view;
     if (v === 'move') startMove(e.detail.arg || 'transfer');
+    if (v === 'rcv') startReceive();
     if (v === 'ret') startReturn();
     if (v === 'unp') startUnpack();
     if (v === 'rep') startRepack();
