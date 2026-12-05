@@ -140,10 +140,17 @@ function setup() {
   Logger.log(missing.length ? 'Missing tabs: ' + missing.join(', ') : 'All tabs found. Backend ready, version ' + VERSION +
     '. Set the name and PIN of USR005 (Supply Chain Manager) in USR_Master and change USR_Active to YES.');
 }
+/** Makes sure the tab's grid has at least n columns (new tabs and sized tabs stop at their last column). */
+function ensureCols_(sh, n) {
+  if (typeof sh.getMaxColumns !== 'function') return;
+  var have = sh.getMaxColumns();
+  if (have < n) sh.insertColumnsAfter(have, n - have);
+}
 /** Adds any missing header cells at the end of row 1 (columns are matched by name). */
 function addHeader_(name, cols) {
-  var sh = sh_(name), lastCol = Math.max(1, sh.getLastColumn ? sh.getLastColumn() : cols.length);
-  var h = sh.getRange(1, 1, 1, lastCol).getDisplayValues()[0];
+  var sh = sh_(name);
+  ensureCols_(sh, cols.length);
+  var h = sh.getRange(1, 1, 1, cols.length).getDisplayValues()[0];
   cols.forEach(function (c, i) { if (h[i] !== c) sh.getRange(1, i + 1).setValue(c); });
 }
 /** Adds a named column if missing. Returns its 1-based position. */
@@ -152,6 +159,7 @@ function addColumn_(name, col) {
   var i = h.indexOf(col);
   if (i >= 0) return i + 1;
   var n = h.filter(String).length + 1;
+  ensureCols_(sh, n);
   sh.getRange(1, n).setValue(col);
   return n;
 }
